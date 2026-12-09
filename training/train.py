@@ -291,7 +291,7 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Run a 1-step synthetic forward/backward check.")
     args = parser.parse_args()
 
-    device = get_torch_device(args.device)
+    device = get_torch_device(args.device, cap_vram=False)
     model = NeuralTryOnPipeline().to(device)
     perceptual = PerceptualLoss(device).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)

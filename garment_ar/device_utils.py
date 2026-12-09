@@ -17,11 +17,12 @@ def resolve_repo_path(path: str | Path) -> Path:
     return p if p.is_absolute() else (REPO_ROOT / p)
 
 
-def get_torch_device(requested: str | None = None):
+def get_torch_device(requested: str | None = None, cap_vram: bool = True):
     """Select active compute device (`cuda` -> `mps` -> `cpu`) with optional override.
 
-    On CUDA (e.g., 4 GB RTX 3050), caps per-process VRAM fraction to keep footprint
-    comfortably under 1.5 GB.
+    On low-VRAM CUDA GPUs (<= 8 GB, e.g., 4 GB RTX 3050) during inference (`cap_vram=True`),
+    caps per-process VRAM fraction to <= 1.5 GB. Cloud GPUs (> 8 GB) and training (`cap_vram=False`)
+    can use full VRAM.
     """
     import torch
 
@@ -35,16 +36,18 @@ def get_torch_device(requested: str | None = None):
         device = torch.device("cuda")
         props = torch.cuda.get_device_properties(0)
         total_gb = props.total_memory / (1024.0 ** 3)
-        if total_gb > 1.5:
+        cap_note = "full VRAM"
+        if cap_vram and total_gb <= 8.0 and total_gb > 1.5:
             frac = min(1.0, 1.5 / total_gb)
             try:
                 torch.cuda.set_per_process_memory_fraction(frac, 0)
+                cap_note = "cap <= 1.50 GB"
             except Exception:
                 pass
-        key = f"cuda:{props.name}"
+        key = f"cuda:{props.name}:{cap_note}"
         if key not in _LOGGED_DEVICES:
             _LOGGED_DEVICES.add(key)
-            print(f"[Atelier] Compute device: cuda ({props.name}, {total_gb:.2f} GB VRAM, cap <= 1.50 GB)")
+            print(f"[Atelier] Compute device: cuda ({props.name}, {total_gb:.2f} GB VRAM, {cap_note})")
         return device
 
     if choice == "mps" or (choice == "auto" and torch.backends.mps.is_available()):
