@@ -20,8 +20,8 @@ def resolve_repo_path(path: str | Path) -> Path:
 def get_torch_device(requested: str | None = None, cap_vram: bool = True):
     """Select active compute device (`cuda` -> `mps` -> `cpu`) with optional override.
 
-    On low-VRAM CUDA GPUs (<= 8 GB, e.g., 4 GB RTX 3050) during inference (`cap_vram=True`),
-    caps per-process VRAM fraction to <= 1.5 GB. Cloud GPUs (> 8 GB) and training (`cap_vram=False`)
+    On low-VRAM CUDA GPUs (<= 6.0 GB, e.g., 4 GB RTX 3050) during inference (`cap_vram=True`),
+    caps per-process VRAM fraction to <= 1.50 GB. Cloud GPUs (> 6.0 GB) and training (`cap_vram=False`)
     can use full VRAM.
     """
     import torch
@@ -37,7 +37,7 @@ def get_torch_device(requested: str | None = None, cap_vram: bool = True):
         props = torch.cuda.get_device_properties(0)
         total_gb = props.total_memory / (1024.0 ** 3)
         cap_note = "full VRAM"
-        if cap_vram and total_gb <= 8.0 and total_gb > 1.5:
+        if cap_vram and total_gb <= 6.0 and total_gb > 1.5:
             frac = min(1.0, 1.5 / total_gb)
             try:
                 torch.cuda.set_per_process_memory_fraction(frac, 0)

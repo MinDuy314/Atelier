@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -70,9 +71,9 @@ def _normalize_viton_root(out_root: Path) -> Path:
     raise RuntimeError(f"Could not find `train/image` after extracting VITON-HD into {out_root}")
 
 
-def download_viton_subset(out_root: Path, subset_count: int = 60) -> Path:
+def download_viton_subset(out_root: Path, subset_count: int = 60, hf_token: str | None = None) -> Path:
     """Download `subset_count` paired VITON-HD samples locally into `data/viton_hd/train/`."""
-    api = HfApi()
+    api = HfApi(token=hf_token)
     all_files = api.list_repo_files(repo_id=VITON_SUBSET_REPO, repo_type="dataset")
     image_files = sorted(f for f in all_files if f.startswith("image/") and f.lower().endswith((".jpg", ".png")))
     selected_stems = [Path(f).stem for f in image_files[:subset_count]]
@@ -105,7 +106,7 @@ def download_viton_subset(out_root: Path, subset_count: int = 60) -> Path:
 
     def _fetch(item: tuple[str, Path]) -> None:
         rel, dst = item
-        cached = Path(hf_hub_download(repo_id=VITON_SUBSET_REPO, filename=rel, repo_type="dataset"))
+        cached = Path(hf_hub_download(repo_id=VITON_SUBSET_REPO, filename=rel, repo_type="dataset", token=hf_token))
         shutil.copy2(cached, dst)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -115,7 +116,7 @@ def download_viton_subset(out_root: Path, subset_count: int = 60) -> Path:
     return train_dir
 
 
-def download_viton_full(out_root: Path, viton_url: str | None = None) -> Path:
+def download_viton_full(out_root: Path, viton_url: str | None = None, hf_token: str | None = None) -> Path:
     """Download & extract full VITON-HD (`zalando-hd-resized.zip`, ~4.4 GB) into `data/viton_hd/`."""
     out_root.mkdir(parents=True, exist_ok=True)
     if (out_root / "train" / "image").is_dir():
@@ -132,6 +133,7 @@ def download_viton_full(out_root: Path, viton_url: str | None = None) -> Path:
                 filename=VITON_FULL_ZIP,
                 repo_type="dataset",
                 local_dir=str(out_root),
+                token=hf_token,
             )
         )
 
@@ -180,12 +182,14 @@ def main() -> None:
     parser.add_argument("--subset-count", type=int, default=60, help="Number of pairs when --subset-only is set.")
     parser.add_argument("--viton-url", type=str, default=None, help="Optional custom mirror/GDrive URL for VITON-HD zip.")
     parser.add_argument("--dresscode-url", type=str, default=None, help="Optional DressCode archive URL (GDrive/HTTP).")
+    parser.add_argument("--hf-token", type=str, default=None, help="Optional Hugging Face token (defaults to HF_TOKEN env var).")
     args = parser.parse_args()
 
+    hf_token = os.environ.get("HF_TOKEN") or args.hf_token
     if args.subset_only:
-        train_dir = download_viton_subset(args.viton_dir, subset_count=args.subset_count)
+        train_dir = download_viton_subset(args.viton_dir, subset_count=args.subset_count, hf_token=hf_token)
     else:
-        train_dir = download_viton_full(args.viton_dir, viton_url=args.viton_url)
+        train_dir = download_viton_full(args.viton_dir, viton_url=args.viton_url, hf_token=hf_token)
 
     for d in VITON_REQUIRED_DIRS:
         cnt = len(list((train_dir / d).glob("*")))

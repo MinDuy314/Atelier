@@ -7,7 +7,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
 EPOCHS="${EPOCHS:-25}"
-BATCH_SIZE="${BATCH_SIZE:-16}"
+BATCH_SIZE="${BATCH_SIZE:-32}"
 LR="${LR:-2e-4}"
 START_TS="$(date +%s)"
 
@@ -19,11 +19,15 @@ fi
 pip install -r requirements.txt
 
 echo "[Atelier Cloud] 2/4 Downloading & verifying VITON-HD dataset..."
-if [ -n "${DRESSCODE_URL:-}" ]; then
-    python3 training/download_dataset.py --dresscode-url "${DRESSCODE_URL}"
-else
-    python3 training/download_dataset.py
+DL_ARGS=()
+if [ -n "${HF_TOKEN:-}" ]; then
+    echo "[Atelier Cloud] Using HF_TOKEN for authenticated Hugging Face Hub downloads."
+    DL_ARGS+=(--hf-token "${HF_TOKEN}")
 fi
+if [ -n "${DRESSCODE_URL:-}" ]; then
+    DL_ARGS+=(--dresscode-url "${DRESSCODE_URL}")
+fi
+python3 training/download_dataset.py "${DL_ARGS[@]}"
 
 echo "[Atelier Cloud] 3/4 Training NeuralTryOnPipeline (epochs=${EPOCHS}, batch=${BATCH_SIZE}, fp16)..."
 RESUME_FLAG=""
