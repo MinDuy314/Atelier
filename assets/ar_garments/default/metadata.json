@@ -1,0 +1,141 @@
+{
+  "schema_version": "1.0.0",
+  "garment_id": "default",
+  "category": "tshirt",
+  "sleeve_type": "short",
+  "aspect_ratio": 0.9755,
+  "canvas_size": 1024,
+  "depth_backend": "depth_anything_v2_small",
+  "landmark_bindings": {
+    "neck_center": {
+      "landmarks": [
+        11,
+        12
+      ],
+      "weights": [
+        0.5,
+        0.5
+      ]
+    },
+    "neck_right": {
+      "landmarks": [
+        12,
+        11
+      ],
+      "weights": [
+        0.75,
+        0.25
+      ]
+    },
+    "neck_left": {
+      "landmarks": [
+        11,
+        12
+      ],
+      "weights": [
+        0.75,
+        0.25
+      ]
+    },
+    "left_shoulder": {
+      "landmarks": [
+        11
+      ],
+      "weights": [
+        1.0
+      ]
+    },
+    "right_shoulder": {
+      "landmarks": [
+        12
+      ],
+      "weights": [
+        1.0
+      ]
+    },
+    "left_armpit": {
+      "landmarks": [
+        11,
+        23
+      ],
+      "weights": [
+        0.75,
+        0.25
+      ]
+    },
+    "right_armpit": {
+      "landmarks": [
+        12,
+        24
+      ],
+      "weights": [
+        0.75,
+        0.25
+      ]
+    },
+    "left_elbow": {
+      "landmarks": [
+        13
+      ],
+      "weights": [
+        1.0
+      ]
+    },
+    "right_elbow": {
+      "landmarks": [
+        14
+      ],
+      "weights": [
+        1.0
+      ]
+    },
+    "left_cuff": {
+      "landmarks": [
+        15
+      ],
+      "weights": [
+        1.0
+      ]
+    },
+    "right_cuff": {
+      "landmarks": [
+        16
+      ],
+      "weights": [
+        1.0
+      ]
+    },
+    "hem_left": {
+      "landmarks": [
+        23
+      ],
+      "weights": [
+        1.0
+      ]
+    },
+    "hem_center": {
+      "landmarks": [
+        23,
+        24
+      ],
+      "weights": [
+        0.5,
+        0.5
+      ]
+    },
+    "hem_right": {
+      "landmarks": [
+        24
+      ],
+      "weights": [
+        1.0
+      ]
+    }
+  },
+  "garment_shoulder_w": 0.50826,
+  "garment_torso_h": 0.75078,
+  "torso_aspect_ratio": 1.47716,
+  "sleeve_length_ratio": 0.35974,
+  "sleeve_width_ratio": 0.3593,
+  "hem_width_ratio": 0.96069
+}

@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Atelier Virtual Try-On (API + Webcam)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f1115;
+      color: #e6e8ec;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+      padding: 20px;
+      gap: 14px;
+    }
+    header { text-align: center; max-width: 760px; }
+    h1 { font-size: 1.35rem; font-weight: 600; margin-bottom: 4px; }
+    p.sub { font-size: 0.88rem; color: #9aa4b2; }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      justify-content: center;
+      align-items: center;
+    }
+    button, label.btn {
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-size: 0.88rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button.secondary, label.btn {
+      background: #1f2430;
+      border: 1px solid #303848;
+    }
+    button.danger { background: #dc2626; }
+    input[type="file"] { display: none; }
+    label.toggle {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.88rem;
+      color: #cbd5e1;
+      cursor: pointer;
+    }
+    .telemetry {
+      font-size: 0.85rem;
+      color: #93c5fd;
+      background: #171a21;
+      border: 1px solid #262c38;
+      padding: 8px 14px;
+      border-radius: 8px;
+      min-width: min(92vw, 680px);
+      text-align: center;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 14px;
+      width: min(94vw, 1080px);
+    }
+    .panel {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .panel-title {
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: #94a3b8;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .stage {
+      width: 100%;
+      aspect-ratio: 3 / 4;
+      background: #171a21;
+      border: 1px solid #2a303c;
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .stage img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: none;
+    }
+    .placeholder { color: #64748b; font-size: 0.92rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Atelier Virtual Try-On (API-Driven)</h1>
+    <p class="sub">Thin web client: sends camera/image frames to FastAPI (<code>/ws/tryon</code> &amp; <code>/tryon/frame</code>) where MediaPipe + OpenCV run.</p>
+  </header>
+
+  <div class="controls">
+    <button id="btnWebcam">Start Webcam</button>
+    <button id="btnSample" class="secondary">Test Sample Photo</button>
+    <select id="garmentSelect" style="background:#1f2430;color:#fff;border:1px solid #303848;border-radius:8px;padding:9px 12px;font-size:0.88rem;">
+      <option value="default" selected>2D Shirt (Default)</option>
+    </select>
+    <label class="btn">
+      Upload Garment
+      <input id="garmentInput" type="file" accept="image/*" />
+    </label>
+    <label class="toggle">
+      <input id="annotateToggle" type="checkbox" checked />
+      Show Keypoints
+    </label>
+  </div>
+
+  <div class="telemetry" id="status">Ready — click Start Webcam or Test Sample Photo.</div>
+
+  <div class="grid">
+    <div class="panel">
+      <div class="panel-title">Cloth Try-On</div>
+      <div class="stage">
+        <span class="placeholder" id="placeholder">API-processed try-on will appear here</span>
+        <img id="outputImg" alt="Try-On Output" />
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-title">Camera Feed (Original)</div>
+      <div class="stage">
+        <span class="placeholder" id="kpPlaceholder">Original camera / sample photo will appear here</span>
+        <img id="kpImg" alt="Original Camera Feed" />
+      </div>
+    </div>
+  </div>
+
+  <video id="hiddenVideo" autoplay playsinline muted style="display:none;"></video>
+  <canvas id="captureCanvas" style="display:none;"></canvas>
+
+  <script>
+    const btnWebcam = document.getElementById("btnWebcam");
+    const btnSample = document.getElementById("btnSample");
+    const garmentSelect = document.getElementById("garmentSelect");
+    const garmentInput = document.getElementById("garmentInput");
+    const annotateToggle = document.getElementById("annotateToggle");
+    const statusEl = document.getElementById("status");
+    const outputImg = document.getElementById("outputImg");
+    const kpImg = document.getElementById("kpImg");
+    const placeholder = document.getElementById("placeholder");
+    const kpPlaceholder = document.getElementById("kpPlaceholder");
+    const videoEl = document.getElementById("hiddenVideo");
+    const capCanvas = document.getElementById("captureCanvas");
+    const capCtx = capCanvas.getContext("2d");
+
+    let currentGarmentId = garmentSelect.value;
+    garmentSelect.addEventListener("change", () => {
+      currentGarmentId = garmentSelect.value;
+    });
+    let ws = null;
+    let stream = null;
+    let streaming = false;
+    let waitingReply = false;
+
+    function showResultImages(tryonSrc, kpSrc) {
+      if (tryonSrc) {
+        placeholder.style.display = "none";
+        outputImg.src = tryonSrc;
+        outputImg.style.display = "block";
+      }
+      if (kpSrc) {
+        kpPlaceholder.style.display = "none";
+        kpImg.src = kpSrc;
+        kpImg.style.display = "block";
+      }
+    }
+
+    function formatTelemetry(data) {
+      if (!data.detected) {
+        return `No person detected | API: ${data.latency_ms} ms`;
+      }
+      const p = data.pose || {};
+      const fps = (1000 / Math.max(data.latency_ms, 1)).toFixed(1);
+      const yawCut = data.matched_yaw_deg !== null && data.matched_yaw_deg !== undefined
+        ? ` | 3D Cloth Cut: ${data.matched_yaw_deg}°`
+        : "";
+      return `API: ${data.latency_ms} ms (~${fps} FPS) | Yaw: ${p.yaw_deg}° Pitch: ${p.pitch_deg}° Roll: ${p.roll_deg}°${yawCut}`;
+    }
+
+    btnSample.addEventListener("click", async () => {
+      if (streaming) stopWebcam();
+      statusEl.textContent = "Sending sample photo to POST /tryon/frame...";
+      showResultImages(null, "/assets/samples/person.jpg");
+      const imgResp = await fetch("/assets/samples/person.jpg");
+      const blob = await imgResp.blob();
+      const fd = new FormData();
+      fd.append("file", blob, "person.jpg");
+      fd.append("garment_id", currentGarmentId);
+      fd.append("annotate", annotateToggle.checked ? "true" : "false");
+
+      const res = await fetch("/tryon/frame", { method: "POST", body: fd });
+      const data = await res.json();
+      showResultImages(data.image, null);
+      statusEl.textContent = formatTelemetry(data);
+    });
+
+    garmentInput.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      statusEl.textContent = "Uploading & extracting garment on API (POST /garments/upload)...";
+      const fd = new FormData();
+      fd.append("garment_id", "custom");
+      fd.append("file", file);
+      const res = await fetch("/garments/upload", { method: "POST", body: fd });
+      const data = await res.json();
+      if (res.ok) {
+        currentGarmentId = data.garment_id;
+        statusEl.textContent = `Garment '${currentGarmentId}' cached on server!`;
+      } else {
+        statusEl.textContent = `Upload failed: ${data.detail || "error"}`;
+      }
+    });
+
+    function sendNextFrame() {
+      if (!streaming || !ws || ws.readyState !== WebSocket.OPEN || waitingReply) return;
+      if (videoEl.readyState < 2) {
+        requestAnimationFrame(sendNextFrame);
+        return;
+      }
+      const targetW = 480;
+      const targetH = Math.round((videoEl.videoHeight / videoEl.videoWidth) * targetW) || 640;
+      capCanvas.width = targetW;
+      capCanvas.height = targetH;
+
+      // Mirror webcam horizontally for natural self-view
+      capCtx.save();
+      capCtx.scale(-1, 1);
+      capCtx.drawImage(videoEl, -targetW, 0, targetW, targetH);
+      capCtx.restore();
+
+      const frameDataUrl = capCanvas.toDataURL("image/jpeg", 0.75);
+      showResultImages(null, frameDataUrl);
+
+      waitingReply = true;
+      ws.send(JSON.stringify({
+        frame: frameDataUrl,
+        garment_id: currentGarmentId,
+        annotate: annotateToggle.checked,
+      }));
+    }
+
+    function stopWebcam(reason = "Webcam stopped.") {
+      streaming = false;
+      waitingReply = false;
+      if (ws) { ws.close(); ws = null; }
+      if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+      btnWebcam.textContent = "Start Webcam";
+      btnWebcam.classList.remove("danger");
+      statusEl.textContent = reason;
+    }
+
+    btnWebcam.addEventListener("click", async () => {
+      if (streaming) { stopWebcam(); return; }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
+        videoEl.srcObject = stream;
+        await videoEl.play();
+
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        ws = new WebSocket(`${proto}//${location.host}/ws/tryon`);
+        ws.onopen = () => {
+          streaming = true;
+          btnWebcam.textContent = "Stop Webcam";
+          btnWebcam.classList.add("danger");
+          statusEl.textContent = "Connected to /ws/tryon — streaming webcam to API...";
+          sendNextFrame();
+        };
+        ws.onmessage = (evt) => {
+          waitingReply = false;
+          const data = JSON.parse(evt.data);
+          showResultImages(data.frame, null);
+          statusEl.textContent = formatTelemetry(data);
+          if (streaming) requestAnimationFrame(sendNextFrame);
+        };
+        ws.onerror = () => { stopWebcam("WebSocket connection error — check server."); };
+      } catch (err) {
+        statusEl.textContent = `Camera error: ${err.message}`;
+      }
+    });
+  </script>
+</body>
+</html>

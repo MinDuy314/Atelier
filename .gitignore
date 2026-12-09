@@ -1,0 +1,21 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Model weights, datasets & training runs
+models/
+data/
+checkpoints/
+outputs/
+*.pt
+*.pth
+*.onnx
+*.onnx.data
+*.tflite
+*.task
+
+# Local raw test videos
+Test case/
+assets/samples/*.mov
+assets/samples/*.mp4
