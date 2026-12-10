@@ -52,37 +52,41 @@ class PerceptualLoss(nn.Module):
         return torch.bmm(flat, flat.transpose(1, 2)) / float(max(c * h * w, 1))
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor, return_style: bool = False):
-        if self.vgg_blocks is not None:
-            xp = ((pred + 1.0) * 0.5 - self.mean) / self.std
-            xt = ((target + 1.0) * 0.5 - self.mean) / self.std
+        # Always compute VGG19 + Gram matrix in float32 to prevent fp16 overflow (> 65504 -> nan)
+        with torch.amp.autocast(device_type=pred.device.type, enabled=False):
+            pred = pred.float()
+            target = target.float()
+            if self.vgg_blocks is not None:
+                xp = ((pred + 1.0) * 0.5 - self.mean) / self.std
+                xt = ((target + 1.0) * 0.5 - self.mean) / self.std
+                p_loss = pred.new_tensor(0.0)
+                s_loss = pred.new_tensor(0.0)
+                for idx, blk in enumerate(self.vgg_blocks):
+                    xp = blk(xp)
+                    xt = blk(xt)
+                    p_loss = p_loss + F.l1_loss(xp, xt)
+                    if return_style and idx >= 1:
+                        s_loss = s_loss + F.l1_loss(self._gram(xp), self._gram(xt))
+                p_loss = p_loss / len(self.vgg_blocks)
+                return (p_loss, s_loss) if return_style else p_loss
+
             p_loss = pred.new_tensor(0.0)
             s_loss = pred.new_tensor(0.0)
-            for idx, blk in enumerate(self.vgg_blocks):
-                xp = blk(xp)
-                xt = blk(xt)
-                p_loss = p_loss + F.l1_loss(xp, xt)
-                if return_style and idx >= 1:
-                    s_loss = s_loss + F.l1_loss(self._gram(xp), self._gram(xt))
-            p_loss = p_loss / len(self.vgg_blocks)
+            for s in (1.0, 0.5, 0.25):
+                p_s = F.interpolate(pred, scale_factor=s, mode="bilinear", align_corners=False) if s < 1.0 else pred
+                t_s = F.interpolate(target, scale_factor=s, mode="bilinear", align_corners=False) if s < 1.0 else target
+                px = F.conv2d(p_s, self.kx, padding=1, groups=3)
+                tx = F.conv2d(t_s, self.kx, padding=1, groups=3)
+                py = F.conv2d(p_s, self.ky, padding=1, groups=3)
+                ty = F.conv2d(t_s, self.ky, padding=1, groups=3)
+                p_loss = p_loss + F.l1_loss(px, tx) + F.l1_loss(py, ty)
+                if return_style:
+                    fp = torch.cat([p_s, px, py], dim=1)
+                    ft = torch.cat([t_s, tx, ty], dim=1)
+                    s_loss = s_loss + F.l1_loss(self._gram(fp), self._gram(ft))
+            p_loss = p_loss / 3.0
+            s_loss = s_loss / 3.0
             return (p_loss, s_loss) if return_style else p_loss
-
-        p_loss = pred.new_tensor(0.0)
-        s_loss = pred.new_tensor(0.0)
-        for s in (1.0, 0.5, 0.25):
-            p_s = F.interpolate(pred, scale_factor=s, mode="bilinear", align_corners=False) if s < 1.0 else pred
-            t_s = F.interpolate(target, scale_factor=s, mode="bilinear", align_corners=False) if s < 1.0 else target
-            px = F.conv2d(p_s, self.kx, padding=1, groups=3)
-            tx = F.conv2d(t_s, self.kx, padding=1, groups=3)
-            py = F.conv2d(p_s, self.ky, padding=1, groups=3)
-            ty = F.conv2d(t_s, self.ky, padding=1, groups=3)
-            p_loss = p_loss + F.l1_loss(px, tx) + F.l1_loss(py, ty)
-            if return_style:
-                fp = torch.cat([p_s, px, py], dim=1)
-                ft = torch.cat([t_s, tx, ty], dim=1)
-                s_loss = s_loss + F.l1_loss(self._gram(fp), self._gram(ft))
-        p_loss = p_loss / 3.0
-        s_loss = s_loss / 3.0
-        return (p_loss, s_loss) if return_style else p_loss
 
 
 def ssim_loss(pred: torch.Tensor, target: torch.Tensor, window_size: int = 7) -> torch.Tensor:
@@ -117,70 +121,72 @@ def compute_losses(
     perceptual: PerceptualLoss,
     warmup_warper_only: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    person = batch["person"]
-    ag_mask = batch["agnostic_mask"]
-    gt_cloth_mask = batch.get("gt_cloth_mask", ag_mask)
-    final_rgb = out["final_rgb"]
-    warped_rgb = out["warped_cloth"][:, :3]
-    warped_mask = out["warped_cloth"][:, 3:4]
+    # Cast losses to float32 outside autocast so SSIM/Gram/gradients never overflow fp16
+    with torch.amp.autocast(device_type=batch["person"].device.type, enabled=False):
+        person = batch["person"].float()
+        ag_mask = batch["agnostic_mask"].float()
+        gt_cloth_mask = batch.get("gt_cloth_mask", ag_mask).float()
+        final_rgb = out["final_rgb"].float()
+        warped_rgb = out["warped_cloth"][:, :3].float()
+        warped_mask = out["warped_cloth"][:, 3:4].float()
+        flow_f = out["flow"].float()
+        comp_alpha_f = out["comp_alpha"].float()
+        body_rec = out["body_reconstruct_rgb"].float()
 
-    l_tv = flow_tv_loss(out["flow"])
-    l_warp_mask = F.l1_loss(warped_mask, gt_cloth_mask)
-    # Supervise warped cloth directly against ground-truth worn garment region
-    l_warp_rgb = F.l1_loss(warped_rgb * gt_cloth_mask, person * gt_cloth_mask)
-    l_warp_perc = perceptual(warped_rgb * gt_cloth_mask, person * gt_cloth_mask)
+        l_tv = flow_tv_loss(flow_f)
+        l_warp_mask = F.l1_loss(warped_mask, gt_cloth_mask)
+        l_warp_rgb = F.l1_loss(warped_rgb * gt_cloth_mask, person * gt_cloth_mask)
+        l_warp_perc = perceptual(warped_rgb * gt_cloth_mask, person * gt_cloth_mask)
 
-    if warmup_warper_only:
-        total = 2.0 * l_warp_rgb + 1.5 * l_warp_mask + 0.5 * l_warp_perc + 0.35 * l_tv
-        return total, {
+        if warmup_warper_only:
+            total = 2.0 * l_warp_rgb + 1.5 * l_warp_mask + 0.5 * l_warp_perc + 0.35 * l_tv
+            return total, {
+                "total": float(total.item()),
+                "l1": float(l_warp_rgb.item()),
+                "ssim": 0.0,
+                "perc": float(l_warp_perc.item()),
+                "tv": float(l_tv.item()),
+                "mask": float(l_warp_mask.item()),
+            }
+
+        l_l1 = F.l1_loss(final_rgb, person)
+        l_ssim = ssim_loss(final_rgb, person)
+        l_perc, l_style = perceptual(final_rgb, person, return_style=True)
+        l_mask = l_warp_mask + 0.5 * F.l1_loss(comp_alpha_f, warped_mask.detach())
+        non_cloth_ag = (ag_mask * (1.0 - gt_cloth_mask)).clamp(0.0, 1.0)
+        nc_mass = non_cloth_ag.sum().clamp(min=1.0)
+        l_body_l1 = (torch.abs(body_rec - person) * non_cloth_ag).sum() / nc_mass
+
+        comp_body = body_rec * ag_mask + person * (1.0 - ag_mask)
+        seam_band = (F.max_pool2d(non_cloth_ag, kernel_size=5, stride=1, padding=2) * (1.0 - gt_cloth_mask)).clamp(0.0, 1.0)
+        dx_b = torch.abs((comp_body[:, :, :, 1:] - comp_body[:, :, :, :-1]) - (person[:, :, :, 1:] - person[:, :, :, :-1]))
+        dy_b = torch.abs((comp_body[:, :, 1:, :] - comp_body[:, :, :-1, :]) - (person[:, :, 1:, :] - person[:, :, :-1, :]))
+        l_body_grad = (
+            (dx_b * seam_band[:, :, :, 1:]).sum() / seam_band[:, :, :, 1:].sum().clamp(min=1.0)
+            + (dy_b * seam_band[:, :, 1:, :]).sum() / seam_band[:, :, 1:, :].sum().clamp(min=1.0)
+        )
+        l_body = 2.0 * l_body_l1 + 1.5 * l_body_grad
+
+        total = (
+            1.0 * l_l1
+            + 0.5 * l_ssim
+            + 0.35 * l_perc
+            + 2.0 * l_style
+            + 0.25 * l_tv
+            + 0.5 * l_mask
+            + 0.75 * l_warp_rgb
+            + 0.25 * l_warp_perc
+            + l_body
+        )
+        stats = {
             "total": float(total.item()),
-            "l1": float(l_warp_rgb.item()),
-            "ssim": 0.0,
-            "perc": float(l_warp_perc.item()),
+            "l1": float(l_l1.item()),
+            "ssim": float(l_ssim.item()),
+            "perc": float(l_perc.item()),
             "tv": float(l_tv.item()),
-            "mask": float(l_warp_mask.item()),
+            "mask": float(l_mask.item()),
         }
-
-    l_l1 = F.l1_loss(final_rgb, person)
-    l_ssim = ssim_loss(final_rgb, person)
-    l_perc, l_style = perceptual(final_rgb, person, return_style=True)
-    l_mask = l_warp_mask + 0.5 * F.l1_loss(out["comp_alpha"], warped_mask.detach())
-    non_cloth_ag = (ag_mask * (1.0 - gt_cloth_mask)).clamp(0.0, 1.0)
-    body_rec = out["body_reconstruct_rgb"]
-    nc_mass = non_cloth_ag.sum().clamp(min=1.0)
-    l_body_l1 = (torch.abs(body_rec - person) * non_cloth_ag).sum() / nc_mass
-
-    # Boundary-gradient continuity across non-cloth agnostic seams (smooth skin/arms/background transition)
-    comp_body = body_rec * ag_mask + person * (1.0 - ag_mask)
-    seam_band = (F.max_pool2d(non_cloth_ag, kernel_size=5, stride=1, padding=2) * (1.0 - gt_cloth_mask)).clamp(0.0, 1.0)
-    dx_b = torch.abs((comp_body[:, :, :, 1:] - comp_body[:, :, :, :-1]) - (person[:, :, :, 1:] - person[:, :, :, :-1]))
-    dy_b = torch.abs((comp_body[:, :, 1:, :] - comp_body[:, :, :-1, :]) - (person[:, :, 1:, :] - person[:, :, :-1, :]))
-    l_body_grad = (
-        (dx_b * seam_band[:, :, :, 1:]).sum() / seam_band[:, :, :, 1:].sum().clamp(min=1.0)
-        + (dy_b * seam_band[:, :, 1:, :]).sum() / seam_band[:, :, 1:, :].sum().clamp(min=1.0)
-    )
-    l_body = 2.0 * l_body_l1 + 1.5 * l_body_grad
-
-    total = (
-        1.0 * l_l1
-        + 0.5 * l_ssim
-        + 0.35 * l_perc
-        + 2.0 * l_style
-        + 0.25 * l_tv
-        + 0.5 * l_mask
-        + 0.75 * l_warp_rgb
-        + 0.25 * l_warp_perc
-        + l_body
-    )
-    stats = {
-        "total": float(total.item()),
-        "l1": float(l_l1.item()),
-        "ssim": float(l_ssim.item()),
-        "perc": float(l_perc.item()),
-        "tv": float(l_tv.item()),
-        "mask": float(l_mask.item()),
-    }
-    return total, stats
+        return total, stats
 
 
 def _tensor_to_bgr_uint8(t: torch.Tensor) -> np.ndarray:
