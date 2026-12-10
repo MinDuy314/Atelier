@@ -444,6 +444,7 @@ def main() -> None:
             "epoch": epoch,
             "best_val_loss": min(best_val_loss, val_loss),
         }
+        torch.save(ckpt_payload, args.save_dir / "latest.pt")
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             torch.save(ckpt_payload, args.save_dir / "best.pt")
