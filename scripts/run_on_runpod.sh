@@ -29,15 +29,19 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Ordered by price/performance: Community 4090 ($0.34/h) -> Community 3090 ($0.22/h) -> Community A4500 ($0.19/h) -> Secure A4500 ($0.25/h) -> Secure 3090 ($0.50/h)
+# Ordered by price/performance: Community 4090 ($0.34/h) -> Community 3090 ($0.22/h) -> Community 4000 Ada ($0.20/h) -> Community A4500 ($0.19/h) -> Community A4000 ($0.17/h) -> Secure fallbacks
 if [ -n "${GPU_ID:-}" ]; then
     CANDIDATES=("${CLOUD_TYPE:-COMMUNITY}|${GPU_ID}")
 else
     CANDIDATES=(
         "COMMUNITY|NVIDIA GeForce RTX 4090"
         "COMMUNITY|NVIDIA GeForce RTX 3090"
+        "COMMUNITY|NVIDIA RTX 4000 Ada Generation"
         "COMMUNITY|NVIDIA RTX A4500"
+        "COMMUNITY|NVIDIA RTX A4000"
+        "SECURE|NVIDIA RTX A4000"
         "SECURE|NVIDIA RTX A4500"
+        "SECURE|NVIDIA RTX 4000 Ada Generation"
         "SECURE|NVIDIA GeForce RTX 3090"
     )
 fi
