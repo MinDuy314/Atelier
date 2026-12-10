@@ -148,8 +148,14 @@ class LocalCorrelation2D(nn.Module):
         p_norm = F.normalize(pose_feat, dim=1, eps=1e-6)
         c_norm = F.normalize(cloth_feat, dim=1, eps=1e-6)
         r = self.radius
+        b, ch, h, w = p_norm.shape
+        if self.training:
+            # Single batched unfold + matmul kernel (much faster on CUDA inside checkpoint)
+            c_pad = F.pad(c_norm, (r, r, r, r), mode="constant", value=0.0)
+            cols = F.unfold(c_pad, kernel_size=self.k, stride=1).view(b, ch, self.k * self.k, h * w)
+            p_flat = p_norm.view(b, ch, 1, h * w)
+            return (cols * p_flat).sum(dim=1).view(b, self.k * self.k, h, w)
         c_pad = F.pad(c_norm, (r, r, r, r), mode="constant", value=0.0)
-        _, _, h, w = p_norm.shape
         corrs: list[torch.Tensor] = []
         for dy in range(self.k):
             for dx in range(self.k):

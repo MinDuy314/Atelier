@@ -116,10 +116,10 @@ if [ -z "${POD_ID}" ]; then
     exit 1
 fi
 
-SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i "${SSH_KEY}" -p "${SSH_PORT}")
-SCP_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i "${SSH_KEY}" -P "${SSH_PORT}")
+SSH_OPTS=(-o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o TCPKeepAlive=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i "${SSH_KEY}" -p "${SSH_PORT}")
+SCP_OPTS=(-o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o TCPKeepAlive=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i "${SSH_KEY}" -P "${SSH_PORT}")
 
-REMOTE_CMD=$(cat <<EOF
+REMOTE_BOOTSTRAP=$(cat <<EOF
 set -euo pipefail
 mkdir -p /workspace
 cd /workspace
@@ -129,11 +129,51 @@ else
     git clone "${REPO_URL}" /workspace/Atelier
     cd /workspace/Atelier
 fi
-HF_TOKEN="${HF_TOKEN:-}" EPOCHS="${EPOCHS}" BATCH_SIZE="${BATCH_SIZE}" DRESSCODE_URL="${DRESSCODE_URL:-}" bash training/setup_cloud.sh
+rm -f /workspace/Atelier/.train_exit /workspace/train.log
+nohup bash -c 'cd /workspace/Atelier && HF_TOKEN="${HF_TOKEN:-}" EPOCHS="${EPOCHS}" BATCH_SIZE="${BATCH_SIZE}" DRESSCODE_URL="${DRESSCODE_URL:-}" bash training/setup_cloud.sh; echo \$? > /workspace/Atelier/.train_exit' > /workspace/train.log 2>&1 </dev/null &
+echo \$! > /workspace/Atelier/.train_pid
+echo "[RunPod] Started detached training PID \$(cat /workspace/Atelier/.train_pid)"
 EOF
 )
 
-ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" "${REMOTE_CMD}"
+ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" "${REMOTE_BOOTSTRAP}"
+
+echo "[RunPod] Streaming detached training log (auto-reconnects on SSH drops)..."
+LAST_LINE=0
+while true; do
+    STATUS_OUT="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" "
+        TOTAL=\$(wc -l < /workspace/train.log 2>/dev/null || echo 0)
+        if [ \"\$TOTAL\" -gt \"${LAST_LINE}\" ]; then
+            sed -n \"\$((${LAST_LINE} + 1)),\${TOTAL}p\" /workspace/train.log
+        fi
+        echo \"__META__:\${TOTAL}:\$(cat /workspace/Atelier/.train_exit 2>/dev/null || echo RUNNING)\"
+    " 2>/dev/null || echo "__SSH_RETRY__")"
+
+    if [ "${STATUS_OUT}" = "__SSH_RETRY__" ]; then
+        echo "[RunPod] Transient SSH disconnect; reconnecting in 15s (training continues in /workspace)..."
+        sleep 15
+        continue
+    fi
+
+    META_LINE="$(printf '%s\n' "${STATUS_OUT}" | grep '^__META__:' | tail -n 1 || true)"
+    LOG_LINES="$(printf '%s\n' "${STATUS_OUT}" | grep -v '^__META__:' || true)"
+    if [ -n "${LOG_LINES}" ]; then
+        printf '%s\n' "${LOG_LINES}"
+    fi
+    if [ -n "${META_LINE}" ]; then
+        LAST_LINE="${META_LINE#__META__:}"
+        LAST_LINE="${LAST_LINE%%:*}"
+        TRAIN_STATE="${META_LINE##*:}"
+        if [ "${TRAIN_STATE}" != "RUNNING" ]; then
+            echo "[RunPod] Remote training finished with exit code: ${TRAIN_STATE}"
+            if [ "${TRAIN_STATE}" != "0" ]; then
+                exit "${TRAIN_STATE}"
+            fi
+            break
+        fi
+    fi
+    sleep 20
+done
 
 echo "[RunPod] Downloading trained weights into local models/..."
 mkdir -p "${REPO_ROOT}/models"
