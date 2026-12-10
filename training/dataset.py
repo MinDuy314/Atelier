@@ -55,6 +55,7 @@ class PairedTryOnDataset(Dataset):
         img_h: int = 384,
         img_w: int = 288,
         augment: bool = True,
+        return_heatmaps: bool = True,
     ) -> None:
         self.root = Path(root)
         self.dataset_type = dataset_type.lower()
@@ -62,6 +63,7 @@ class PairedTryOnDataset(Dataset):
         self.img_h = img_h
         self.img_w = img_w
         self.augment = augment
+        self.return_heatmaps = return_heatmaps
         self.samples = self._discover_samples()
 
     def _discover_samples(self) -> list[dict[str, Path]]:
@@ -260,18 +262,21 @@ class PairedTryOnDataset(Dataset):
         gt_cloth_mask_t = torch.from_numpy(gt_cloth_mask[None, ...])
         skin_mask_t = torch.from_numpy(skin_mask[None, ...])
         agnostic_rgb_t = person_t * (1.0 - ag_mask_t)
-        pose_hm_t = build_pose_heatmaps(torch.from_numpy(kpts), self.img_h, self.img_w)
+        kpts_t = torch.from_numpy(kpts)
 
-        return {
+        out = {
             "person": person_t,
             "agnostic_rgb": agnostic_rgb_t,
             "agnostic_mask": ag_mask_t,
             "gt_cloth_mask": gt_cloth_mask_t,
-            "pose_heatmaps": pose_hm_t,
+            "kpts": kpts_t,
             "cloth_rgba": torch.cat([cloth_rgb_t, cloth_mask_t], dim=0),
             "cloth_mask": cloth_mask_t,
             "skin_mask": skin_mask_t,
         }
+        if self.return_heatmaps:
+            out["pose_heatmaps"] = build_pose_heatmaps(kpts_t, self.img_h, self.img_w)
+        return out
 
 
 class VideoAdaptationDataset(Dataset):

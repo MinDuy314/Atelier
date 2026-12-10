@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
 
 from garment_ar.device_utils import get_torch_device
 from training.dataset import PairedTryOnDataset
-from training.model import NUM_POSE_CHANNELS, NeuralTryOnPipeline
+from training.model import NUM_POSE_CHANNELS, NeuralTryOnPipeline, build_pose_heatmaps_batch
 
 
 class PerceptualLoss(nn.Module):
@@ -195,6 +195,12 @@ def _tensor_to_bgr_uint8(t: torch.Tensor) -> np.ndarray:
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
 
+def _ensure_pose_heatmaps(batch: dict[str, torch.Tensor], img_h: int, img_w: int) -> torch.Tensor:
+    if "pose_heatmaps" in batch:
+        return batch["pose_heatmaps"]
+    return build_pose_heatmaps_batch(batch["kpts"], img_h, img_w)
+
+
 @torch.no_grad()
 def save_preview_grid(
     model: NeuralTryOnPipeline,
@@ -208,13 +214,15 @@ def save_preview_grid(
     batch = next(iter(val_loader))
     n_avail = batch["person"].shape[0]
     n_pair = min(2, n_avail)
+    img_h, img_w = batch["person"].shape[-2:]
 
     def _render_rows(sub_b: dict[str, torch.Tensor], tag: str) -> list[np.ndarray]:
+        pose_hm = _ensure_pose_heatmaps(sub_b, img_h, img_w)
         out = model(
             sub_b["cloth_rgba"],
             sub_b["agnostic_rgb"],
             sub_b["agnostic_mask"],
-            sub_b["pose_heatmaps"],
+            pose_hm,
             sub_b["skin_mask"],
         )
         built: list[np.ndarray] = []
@@ -261,12 +269,13 @@ def evaluate(
     steps = 0
     for batch in val_loader:
         batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+        pose_hm = _ensure_pose_heatmaps(batch, *batch["person"].shape[-2:])
         with torch.amp.autocast(device_type=device.type, enabled=use_amp):
             out = model(
                 batch["cloth_rgba"],
                 batch["agnostic_rgb"],
                 batch["agnostic_mask"],
-                batch["pose_heatmaps"],
+                pose_hm,
                 batch["skin_mask"],
             )
             loss, _ = compute_losses(out, batch, perceptual, warmup_warper_only=False)
@@ -285,7 +294,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--val-ratio", type=float, default=0.05)
-    parser.add_argument("--num-workers", type=int, default=min(8, os.cpu_count() or 4))
+    parser.add_argument("--num-workers", type=int, default=min(12, os.cpu_count() or 4))
     parser.add_argument("--img-h", type=int, default=384)
     parser.add_argument("--img-w", type=int, default=288)
     parser.add_argument("--fp16", action="store_true", help="Enable mixed precision training.")
@@ -348,11 +357,11 @@ def main() -> None:
 
     ds_train_full = PairedTryOnDataset(
         args.data_root, dataset_type=args.dataset_type, split=args.split,
-        img_h=args.img_h, img_w=args.img_w, augment=(args.overfit_limit == 0),
+        img_h=args.img_h, img_w=args.img_w, augment=(args.overfit_limit == 0), return_heatmaps=False,
     )
     ds_val_full = PairedTryOnDataset(
         args.data_root, dataset_type=args.dataset_type, split=args.split,
-        img_h=args.img_h, img_w=args.img_w, augment=False,
+        img_h=args.img_h, img_w=args.img_w, augment=False, return_heatmaps=False,
     )
     total_n = len(ds_train_full)
     if total_n == 0:
@@ -415,13 +424,14 @@ def main() -> None:
         running = 0.0
         for step, batch in enumerate(train_loader, start=1):
             batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+            pose_hm = _ensure_pose_heatmaps(batch, args.img_h, args.img_w)
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, enabled=use_amp):
                 out = model(
                     batch["cloth_rgba"],
                     batch["agnostic_rgb"],
                     batch["agnostic_mask"],
-                    batch["pose_heatmaps"],
+                    pose_hm,
                     batch["skin_mask"],
                 )
                 loss, stats = compute_losses(out, batch, perceptual, warmup_warper_only=is_warmup)

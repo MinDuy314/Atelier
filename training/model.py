@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 NUM_KEYPOINTS = 13
 BONE_PAIRS = (
@@ -28,38 +29,44 @@ def build_pose_heatmaps(
     sigma: float = 6.0,
 ) -> torch.Tensor:
     """Convert `(13, 3)` normalized `(x, y, conf)` keypoints into `(21, H, W)` joint + bone affinity maps."""
-    device = kpts.device
-    ys = torch.arange(img_h, device=device, dtype=torch.float32).view(1, img_h, 1)
-    xs = torch.arange(img_w, device=device, dtype=torch.float32).view(1, 1, img_w)
+    return build_pose_heatmaps_batch(kpts.unsqueeze(0), img_h, img_w, sigma=sigma).squeeze(0)
 
-    kx = (kpts[:, 0] * float(img_w)).view(NUM_KEYPOINTS, 1, 1)
-    ky = (kpts[:, 1] * float(img_h)).view(NUM_KEYPOINTS, 1, 1)
-    conf = (kpts[:, 2] > 0.05).to(torch.float32)
+
+def build_pose_heatmaps_batch(
+    kpts: torch.Tensor,
+    img_h: int,
+    img_w: int,
+    sigma: float = 6.0,
+) -> torch.Tensor:
+    """Batched GPU/CPU conversion of `(B, 13, 3)` keypoints into `(B, 21, H, W)` joint + bone affinity maps."""
+    b = kpts.shape[0]
+    device = kpts.device
+    ys = torch.arange(img_h, device=device, dtype=torch.float32).view(1, 1, img_h, 1)
+    xs = torch.arange(img_w, device=device, dtype=torch.float32).view(1, 1, 1, img_w)
+
+    kx = (kpts[:, :, 0] * float(img_w)).view(b, NUM_KEYPOINTS, 1, 1)
+    ky = (kpts[:, :, 1] * float(img_h)).view(b, NUM_KEYPOINTS, 1, 1)
+    conf = (kpts[:, :, 2] > 0.05).to(torch.float32)
 
     dist2 = (xs - kx).pow(2) + (ys - ky).pow(2)
-    joint_maps = torch.exp(-dist2 / (2.0 * sigma * sigma)) * conf.view(NUM_KEYPOINTS, 1, 1)
+    joint_maps = torch.exp(-dist2 / (2.0 * sigma * sigma)) * conf.view(b, NUM_KEYPOINTS, 1, 1)
 
-    # Connected limb/torso bone affinity ribbons
-    bone_maps: list[torch.Tensor] = []
+    idx_a = torch.tensor([p[0] for p in BONE_PAIRS], device=device, dtype=torch.long)
+    idx_b = torch.tensor([p[1] for p in BONE_PAIRS], device=device, dtype=torch.long)
+    ax = (kpts[:, idx_a, 0] * float(img_w)).view(b, len(BONE_PAIRS), 1, 1)
+    ay = (kpts[:, idx_a, 1] * float(img_h)).view(b, len(BONE_PAIRS), 1, 1)
+    bx = (kpts[:, idx_b, 0] * float(img_w)).view(b, len(BONE_PAIRS), 1, 1)
+    by = (kpts[:, idx_b, 1] * float(img_h)).view(b, len(BONE_PAIRS), 1, 1)
+    abx = bx - ax
+    aby = by - ay
+    denom = abx * abx + aby * aby + 1e-6
+    t = (((xs - ax) * abx + (ys - ay) * aby) / denom).clamp(0.0, 1.0)
+    seg_d2 = (xs - (ax + t * abx)).pow(2) + (ys - (ay + t * aby)).pow(2)
     bone_sigma2 = 2.0 * (sigma * 0.85) ** 2
-    grid_x = xs.squeeze(0)  # (1, W)
-    grid_y = ys.squeeze(0)  # (H, 1)
-    for idx_a, idx_b in BONE_PAIRS:
-        ax = kpts[idx_a, 0] * float(img_w)
-        ay = kpts[idx_a, 1] * float(img_h)
-        bx = kpts[idx_b, 0] * float(img_w)
-        by = kpts[idx_b, 1] * float(img_h)
-        abx = bx - ax
-        aby = by - ay
-        denom = abx * abx + aby * aby + 1e-6
-        t = (((grid_x - ax) * abx + (grid_y - ay) * aby) / denom).clamp(0.0, 1.0)
-        proj_x = ax + t * abx
-        proj_y = ay + t * aby
-        seg_d2 = (grid_x - proj_x).pow(2) + (grid_y - proj_y).pow(2)
-        valid_pair = conf[idx_a] * conf[idx_b]
-        bone_maps.append(torch.exp(-seg_d2 / bone_sigma2) * valid_pair)
+    valid_pair = (conf[:, idx_a] * conf[:, idx_b]).view(b, len(BONE_PAIRS), 1, 1)
+    bone_maps = torch.exp(-seg_d2 / bone_sigma2) * valid_pair
 
-    return torch.cat([joint_maps, torch.stack(bone_maps, dim=0)], dim=0)
+    return torch.cat([joint_maps, bone_maps], dim=1)
 
 
 class SEBlock(nn.Module):
@@ -130,20 +137,19 @@ class _MultiScaleFPNEncoder(nn.Module):
 
 
 class LocalCorrelation2D(nn.Module):
-    """Explicit local `(2r+1)x(2r+1)` (default `9x9`) dot-product correlation between pose and cloth features."""
+    """Explicit local `(2r+1)x(2r+1)` dot-product correlation between pose and cloth features."""
 
     def __init__(self, radius: int = 4) -> None:
         super().__init__()
         self.radius = radius
         self.k = 2 * radius + 1
 
-    def forward(self, pose_feat: torch.Tensor, cloth_feat: torch.Tensor) -> torch.Tensor:
+    def _compute(self, pose_feat: torch.Tensor, cloth_feat: torch.Tensor) -> torch.Tensor:
         p_norm = F.normalize(pose_feat, dim=1, eps=1e-6)
         c_norm = F.normalize(cloth_feat, dim=1, eps=1e-6)
         r = self.radius
         c_pad = F.pad(c_norm, (r, r, r, r), mode="constant", value=0.0)
-        b, c, h, w = p_norm.shape
-        # Explicit slice shifts over 9x9 neighborhood (cleanly traceable for ONNX & CoreML)
+        _, _, h, w = p_norm.shape
         corrs: list[torch.Tensor] = []
         for dy in range(self.k):
             for dx in range(self.k):
@@ -151,16 +157,24 @@ class LocalCorrelation2D(nn.Module):
                 corrs.append((p_norm * c_shift).sum(dim=1, keepdim=True))
         return torch.cat(corrs, dim=1)
 
+    def forward(self, pose_feat: torch.Tensor, cloth_feat: torch.Tensor) -> torch.Tensor:
+        if self.training and (pose_feat.requires_grad or cloth_feat.requires_grad):
+            return checkpoint(
+                self._compute, pose_feat, cloth_feat, use_reentrant=False
+            )
+        return self._compute(pose_feat, cloth_feat)
+
 
 class ClothFlowNet(nn.Module):
-    """Module 1: Coarse-to-fine multi-scale optical flow warper (`1/8 -> 1/4 -> 1/2 -> 1/1`) with 9x9 correlation."""
+    """Module 1: Coarse-to-fine multi-scale optical flow warper (`1/8 -> 1/4 -> 1/2 -> 1/1`) with correlation."""
 
     def __init__(self, pose_cond_ch: int = POSE_COND_CH) -> None:
         super().__init__()
         widths = (40, 80, 144, 192)
         self.cloth_enc = _MultiScaleFPNEncoder(4, widths=widths)
         self.pose_enc = _MultiScaleFPNEncoder(pose_cond_ch, widths=widths)
-        self.corr = LocalCorrelation2D(radius=4)  # 9x9 = 81 correlation channels
+        self.corr3 = LocalCorrelation2D(radius=4)  # 9x9 = 81 channels at 1/8
+        self.corr2 = LocalCorrelation2D(radius=2)  # 5x5 = 25 channels at 1/4 residual
 
         # Coarse 1/8 stage (with explicit 9x9 correlation volume)
         self.dec4 = ResSEBlock(widths[3] * 2, 160)
@@ -168,8 +182,8 @@ class ClothFlowNet(nn.Module):
         self.dec3 = ResSEBlock(160 + widths[2] * 2 + 48, 112)
         self.flow3_head = nn.Conv2d(112, 2, 3, padding=1)
 
-        # 1/4 stage (warped cloth feat + pose feat + 9x9 correlation + decoder feat)
-        self.corr2_proj = nn.Sequential(nn.Conv2d(81, 32, 1, bias=False), nn.BatchNorm2d(32), nn.SiLU(inplace=True))
+        # 1/4 stage (warped cloth feat + pose feat + 5x5 residual correlation + decoder feat)
+        self.corr2_proj = nn.Sequential(nn.Conv2d(25, 32, 1, bias=False), nn.BatchNorm2d(32), nn.SiLU(inplace=True))
         self.dec2 = ResSEBlock(112 + widths[1] * 2 + 32, 80)
         self.flow2_head = nn.Conv2d(80, 2, 3, padding=1)
 
@@ -209,15 +223,15 @@ class ClothFlowNet(nn.Module):
         # 1/16 -> 1/8 coarse flow with explicit 9x9 correlation
         x = self.dec4(torch.cat([c4, p4], dim=1))
         x = F.interpolate(x, size=c3.shape[-2:], mode="bilinear", align_corners=False)
-        corr3 = self.corr3_proj(self.corr(p3, c3))
+        corr3 = self.corr3_proj(self.corr3(p3, c3))
         x = self.dec3(torch.cat([x, c3, p3, corr3], dim=1))
         flow_3 = torch.tanh(self.flow3_head(x))
 
-        # Warp 1/4 cloth features using upsampled 1/8 flow + 9x9 local correlation
+        # Warp 1/4 cloth features using upsampled 1/8 flow + 5x5 local correlation
         flow_3_up = F.interpolate(flow_3, size=c2.shape[-2:], mode="bilinear", align_corners=False)
         c2_w = self._warp_feat(c2, flow_3_up)
         x = F.interpolate(x, size=c2.shape[-2:], mode="bilinear", align_corners=False)
-        corr2 = self.corr2_proj(self.corr(p2, c2_w))
+        corr2 = self.corr2_proj(self.corr2(p2, c2_w))
         x = self.dec2(torch.cat([x, c2_w, p2, corr2], dim=1))
         flow_2 = (flow_3_up + 0.5 * torch.tanh(self.flow2_head(x))).clamp(-1.0, 1.0)
 
