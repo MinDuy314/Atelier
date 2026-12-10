@@ -81,27 +81,30 @@ if [ -z "${POD_ID}" ]; then
 fi
 echo "[RunPod] Pod ready: ${POD_ID}"
 
-SSH_INFO_JSON="$(runpodctl ssh info "${POD_ID}" -o json)"
-read -r SSH_HOST SSH_PORT SSH_USER <<< "$(python3 -c '
+SSH_INFO_JSON="$(runpodctl ssh info "${POD_ID}" -o json 2>/dev/null || echo '{}')"
+POD_GET_JSON="$(runpodctl pod get "${POD_ID}" -o json 2>/dev/null || echo '{}')"
+SSH_PARSED="$(python3 -c '
 import json, re, sys
-info = json.loads(sys.stdin.read())
-cmd = info.get("ssh_command") or info.get("command") or info.get("ssh") or ""
-host = info.get("host") or info.get("ip") or ""
-port = str(info.get("port") or "")
+info = json.loads(sys.argv[1])
+pod = json.loads(sys.argv[2])
+text = json.dumps(info) + " " + json.dumps(pod)
+host = info.get("host") or info.get("ip") or pod.get("publicIp") or ""
+pm = pod.get("portMappings") or {}
+port = str(info.get("port") or pm.get("22") or "")
 user = info.get("user") or "root"
-if cmd and (not host or not port):
-    m_hp = re.search(r"(?:(?P<u>[^@\s]+)@)?(?P<h>[0-9a-zA-Z\.\-]+)", cmd.split()[-1])
-    m_p = re.search(r"-p\s*(\d+)", cmd)
-    if m_hp:
-        host = host or m_hp.group("h")
-        if m_hp.group("u"): user = m_hp.group("u")
-    if m_p:
-        port = port or m_p.group(1)
-print(host, port or "22", user)
-' <<< "${SSH_INFO_JSON}")"
+m_user_host = re.search(r"([A-Za-z0-9_.-]+)@((?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9.-]+runpod\.io)", text)
+if m_user_host:
+    user = m_user_host.group(1)
+    host = host or m_user_host.group(2)
+m_port = re.search(r"-p\s+(\d+)", text)
+if m_port and not port:
+    port = m_port.group(1)
+print(f"{host}|{port or 22}|{user}")
+' "${SSH_INFO_JSON}" "${POD_GET_JSON}")"
+IFS='|' read -r SSH_HOST SSH_PORT SSH_USER <<< "${SSH_PARSED}"
 
 if [ -z "${SSH_HOST}" ]; then
-    echo "[RunPod] Could not parse SSH host from: ${SSH_INFO_JSON}" >&2
+    echo "[RunPod] Could not parse SSH host. ssh_info=${SSH_INFO_JSON} pod_get=${POD_GET_JSON}" >&2
     exit 1
 fi
 echo "[RunPod] SSH target: ${SSH_USER}@${SSH_HOST}:${SSH_PORT}"
