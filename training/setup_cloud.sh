@@ -24,11 +24,17 @@ START_TS="$(date +%s)"
 
 echo "[Atelier Cloud] Workspace: ${REPO_ROOT}"
 echo "[Atelier Cloud] 1/4 Installing dependencies..."
-if ! python3 -c "import torch; assert torch.cuda.is_available()" >/dev/null 2>&1; then
-    pip install --upgrade pip
-    pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+PIP_FLAGS=""
+if python3 -m pip install --help 2>/dev/null | grep -q -- "break-system-packages"; then
+    PIP_FLAGS="--break-system-packages"
 fi
-pip install -r requirements.txt
+if ! python3 -c "import torch; assert torch.cuda.is_available()" >/dev/null 2>&1; then
+    python3 -m pip install ${PIP_FLAGS} torch torchvision --index-url https://download.pytorch.org/whl/cu121
+fi
+python3 -m pip install ${PIP_FLAGS} -r requirements.txt
+if ! python3 -c "import cv2" >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y -qq libgl1 libglib2.0-0 >/dev/null 2>&1 || true
+fi
 
 echo "[Atelier Cloud] 2/4 Downloading & verifying VITON-HD dataset..."
 DL_ARGS=()
