@@ -10,7 +10,7 @@ REPO_URL="${REPO_URL:-https://github.com/MinDuy314/Atelier.git}"
 POD_NAME="${POD_NAME:-atelier-vton-train}"
 GPU_ID="${GPU_ID:-NVIDIA GeForce RTX 4090}"
 FALLBACK_GPU_ID="${FALLBACK_GPU_ID:-NVIDIA A40}"
-IMAGE="${IMAGE:-runpod/pytorch:2.8.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04}"
+IMAGE="${IMAGE:-runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404}"
 VOLUME_GB="${VOLUME_GB:-60}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
 EPOCHS="${EPOCHS:-25}"
@@ -39,6 +39,7 @@ CREATE_JSON="$(
         --image "${IMAGE}" \
         --volume-in-gb "${VOLUME_GB}" \
         --volume-mount-path "/workspace" \
+        --ports "22/tcp" \
         --ssh \
         --wait \
         -o json 2>/dev/null || true
@@ -62,6 +63,7 @@ if [ -z "${POD_ID}" ] && [ -n "${FALLBACK_GPU_ID}" ] && [ "${FALLBACK_GPU_ID}" !
             --image "${IMAGE}" \
             --volume-in-gb "${VOLUME_GB}" \
             --volume-mount-path "/workspace" \
+            --ports "22/tcp" \
             --ssh \
             --wait \
             -o json
